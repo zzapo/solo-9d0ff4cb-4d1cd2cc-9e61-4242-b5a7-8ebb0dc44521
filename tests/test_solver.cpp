@@ -96,6 +96,57 @@ int main() {
                "tau=2 even load [250,750,250,750]");
     }
 
+    // Live meter-swap transient: lossless limit must be exact wave routing
+    // (no artificial attenuation), and the lossy anchors must match.
+    {
+        std::vector<int> d = {150, 0};
+        // sigma = 0 cold start reaches the lossless steady state [150,0].
+        double peak = 0.0;
+        auto means = simulateSwapTransient(1, 0.0, 16, 60, d,
+                                           SwapMode::ColdStart,
+                                           nullptr, nullptr, &peak);
+        expect(std::fabs(means[means.size() - 2] - 150.0) < 1e-9 &&
+                   std::fabs(means.back()) < 1e-9,
+               "lossless swap transient settles to [150,0]");
+    }
+    {
+        TableService svc;
+        std::vector<int> old_table = {150, 0};
+        std::vector<int> cand = {100, 0};
+        std::vector<int> target = {100, 0};
+        svc.installActive(1, old_table, old_table);
+
+        // Cold start 40 cycles is accepted with the published anchor numbers.
+        SwapRequest r;
+        r.delay = 1; r.leakage = 0.25; r.cells_per_beat = 16;
+        r.mode = SwapMode::ColdStart; r.cycles = 40;
+        r.table = cand; r.target = target;
+        r.peak_limit_mv = 100.0; r.error_limit_mv = 9.0;
+        SwapResult ok = svc.swapTable(r);
+        expect(ok.status == Status::Ok && ok.applied, "cold swap applies");
+        expect(std::fabs(ok.final_load_mv[0] - 91.515744) <= 0.08,
+               "cold swap M=16 first beat anchor");
+        expect(std::fabs(ok.beat_peak_mv - 98.604) <= 0.1,
+               "cold swap beat peak 98.604 +/- 0.1");
+
+        // Reinstall the old table for the rejection checks.
+        svc.installActive(1, old_table, old_table);
+        r.mode = SwapMode::ColdStart; r.cycles = 1;
+        SwapResult short_run = svc.swapTable(r);
+        expect(short_run.status == Status::OutOfTolerance &&
+                   !short_run.applied,
+               "1-cycle cold swap out of tolerance, retained");
+        expect(svc.activeTable() == old_table, "rejected swap keeps old table");
+
+        svc.installActive(1, old_table, old_table);
+        r.mode = SwapMode::DirectCut; r.cycles = 40;
+        SwapResult hot = svc.swapTable(r);
+        expect(hot.status == Status::OverVoltage && !hot.applied,
+               "direct-cut swap over voltage, retained");
+        expect(svc.activeTable() == old_table,
+               "over-voltage swap keeps old table");
+    }
+
     std::printf("\nunit failures=%d\n", failures);
     return failures ? 1 : 0;
 }

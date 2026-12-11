@@ -13,17 +13,17 @@
 
 ```
 solver/
-  pulse_solver.h        # C++ 求解库公开 API（TableService / solve / simulateLoad）
-  pulse_solver.cpp      # 物理模型、周期稳态、整数最小峰值求解、在用表状态
-  pulse_c.h             # 稳定 C ABI（供 C / ctypes / 外部台架直接调用）
+  pulse_solver.h        # C++ 求解库公开 API（TableService / solve / simulateLoad / swapTable）
+  pulse_solver.cpp      # 周期稳态编译、整数最小峰值、在用表状态、换表瞬态波变量 FDTD
+  pulse_c.h             # 稳定 C ABI（供 C / ctypes / 外部台架直接调用，含 pulse_swap_table）
   pulse_c.cpp
 bench/
-  bench.cpp             # 台架程序：直接链接 C++ 库，跑全部锚点 + 性质检查（27 项）
+  bench.cpp             # 台架程序：直接链接 C++ 库，跑全部锚点 + 性质检查（49 项）
 service/
   server.cpp            # 零依赖 C++ HTTP/1.1 编表服务（BSD socket，链接求解库）
 tests/
-  test_solver.cpp       # C++ 单元测试（make unit，16 项）
-  test_api.py           # Python 标准库 HTTP 端到端测试（25 项，python3 -I 可跑）
+  test_solver.cpp       # C++ 单元测试（make unit）
+  test_api.py           # Python 标准库 HTTP 端到端测试（42 项，python3 -I 可跑）
 client/
   pulse_client.py       # 可选 Python 客户端 / CLI
 scripts/
@@ -72,6 +72,49 @@ d = (3/2) T - P u
 `required_peak_mv=P*`，不返回表、不改在用状态；`unreachable` 同理保留
 原表。
 
+## 带电换表瞬态（受潮漏电测线）
+
+换表场景在原夹具上叠加一条**受潮漏电**的开路测线。支线单程延时 τ、
+分布漏电导 σ（0≤σ≤2），每拍离散为 16 或 32 个 Yee 格，仿真 1～2048 个
+周期。电流变量按 50 Ω 归一化，因此驱动与读数都直接以 mV 表示，支线满足
+
+```
+0 < x < τ :  v_t + i_x + σ v = 0,   i_t + v_x = 0
+x = 0      :  电压连续、三端口电流守恒（匹配源 d、匹配 50 Ω 负载）
+x = τ      :  i = 0（开路，电压反射系数 +1）
+```
+
+拍负载 = 接头出射电压在该拍内的**拍均值**；接口返回整个瞬态的**拍均绝对
+峰值**、末周期负载波形及其与目标的最大误差。
+
+- **直切（direct）**：以在用表在同一支线的周期稳态末场为初态（无在用表时
+  取零场），旧表残波与新驱动叠加，可能过压或失配。
+- **冷启（cold）**：从零场开始。
+- 仅当拍均绝对峰值 ≤ 峰限**且**末周期最大误差 ≤ 差限时才把候选表设为
+  在用；否则报 `over_voltage`（过压）或 `out_of_tolerance`（超差）并保留
+  原表。两者同时不达标时按夹具约定报**过压**。
+
+### 数值引擎
+
+采用波变量 Yee FDTD。令每边右行/左行波幅为 R/L（`v=R+L`、`i=R−L`），
+在 CFL=1（`dt=dx=1/每拍格数`）下无损方程把波在格间**精确路由**，接头三
+端口散射 `V0=(2/3)(d+L0)`、开路端 `L=R`，因此无损极限无任何数值色散或
+伪反射。分布漏电 `σv` 在每个电压节点按每子步指数因子
+`g=exp(−σ·dx)` 衰减电压、保持电流；路由（线性）与漏电（线性）融合为每
+节点一次稀疏更新（系数 `cS=(1+g)/2`、`cD=(g−1)/2`），与显式两遍更新
+逐位等价（差 ~1e-13）。
+
+### 已核验的换表锚点（τ=1、σ=0.25）
+
+旧表 `[150,0]` 编译在用后，候选表与目标均为 `[100,0]`，峰限 100 mV、
+差限 9 mV：
+
+| 场景 | 结果 |
+|---|---|
+| 40 周期，直切 | `over_voltage`（残波致拍均峰 ~104.6 mV > 100），留原表 |
+| 1 周期，冷启 | `out_of_tolerance`（末周期误差 ~34.5 mV > 9），留原表 |
+| 40 周期，冷启 | `ok` 并设为在用；两档网格末周期首拍距 91.515744 分别 ≤0.08（16 格）、≤0.04（32 格，细格更准），拍均绝对峰 98.604±0.1 mV |
+
 ### 已核验的三个任务锚点
 
 | 场景 | 请求 | 结果 |
@@ -98,15 +141,17 @@ B1 的目标 `T_A` 正是 D1 在 τ=1 严格波模型下的稳态负载
 
 ```bash
 make all            # 静态库 + 台架 + 服务 + C++ 单元测试
-make unit           # 16 项 C++ 单元测试
-make bench          # 台架程序：27 项检查（含 300 个随机整数精确往返用例）
+make unit           # C++ 单元测试（含换表瞬态锚点）
+make bench          # 台架程序：49 项检查（含 300 个随机整数精确往返用例）
 make test           # unit + bench
-bash scripts/run_e2e.sh          # 全量：构建 + 单测 + 台架 + 起服务 + 25 项 HTTP e2e
+bash scripts/run_e2e.sh          # 全量：构建 + 单测 + 台架 + 起服务 + 42 项 HTTP e2e
 PORT=8080 make run-service       # 直接运行服务（默认 8080）
 ```
 
-实测资源：台架进程峰值 RSS ≈ **3.2 MiB**（Linux ru_maxrss），远低于
-32 MiB 上限；求解矩阵最大 256×256 `long double`，内存 O(N²)。
+实测资源：台架进程峰值 RSS ≈ **3.1 MiB**；换表瞬态在最坏规模
+（τ=32、32 格/拍、N=256、2048 周期）下峰值 RSS ≈ **7 MiB**，均远低于
+32 MiB 上限。瞬态引擎只保留两组 J+1 的波幅缓冲（J=τ·每拍格数 ≤1024），
+内存 O(τ·每拍格数)，与周期数无关。
 
 ## Docker Compose 启动
 
@@ -170,6 +215,35 @@ curl -s http://127.0.0.1:8080/healthz
 `{"delay":1,"table":[...],"target":[...]}` 直接安装在用表（台架/夹具
 预置用），返回 `{"status":"ok","applied":true,"period":N}`。
 
+### `POST /api/v1/swap`
+带电换表瞬态。请求字段（含常用别名）：
+```json
+{"delay": 1, "leakage": 0.25, "cells_per_beat": 16, "mode": "cold",
+ "cycles": 40, "table": [100, 0], "target": [100, 0],
+ "peak_limit_mv": 100, "error_limit_mv": 9}
+```
+- `delay`（别名 `tau`/`branch_delay`）∈[1,32]；`leakage`（别名 `sigma`）
+  ∈[0,2]；`cells_per_beat`（别名 `cells`/`grid`）只能 16 或 32；
+  `mode` 取 `"direct"`（直切）或 `"cold"`（冷启，默认）；`cycles`
+  ∈[1,2048]；`table` 与 `target` 等长（同周期候选表）。
+- 成功（峰限与差限都达标，已设为在用）：
+```json
+{"status":"ok","beat_peak_mv":98.699877,"max_load_error_mv":8.424431,
+ "applied":true,"mode":"cold","cells_per_beat":16,"cycles":40,"period":2,
+ "final_load_mv":[91.575569,-2.609853],"message":"..."}
+```
+- 过压：`status="over_voltage"`，`applied=false`，原表保留。
+- 超差：`status="out_of_tolerance"`，`applied=false`，原表保留。
+- 参数错误：`status="invalid"`。`beat_peak_mv` 是整个瞬态的拍均绝对
+  峰值；`final_load_mv` 是末周期各拍负载均值。
+
+Python 客户端：
+```bash
+python3 -I client/pulse_client.py swap --delay 1 --table 100,0 --target 100,0 \
+    --leakage 0.25 --cells-per-beat 32 --mode cold --cycles 40 \
+    --peak-limit 100 --error-limit 9
+```
+
 Python 客户端：
 ```bash
 python3 -I client/pulse_client.py --base-url http://127.0.0.1:8080 \
@@ -180,23 +254,28 @@ python3 -I client/pulse_client.py query --delay 2
 ## C++ 库 / C ABI / 台架
 
 - C++ API：`#include "pulse_solver.h"`，链接 `build/libpulse_solver.a`。
-  核心类型 `pulse::TableService`（有状态：compile/query/install/active）
-  与无状态 `pulse::solve(pulse::CompileRequest)`、
-  `pulse::simulateLoad(tau, drive)`。
-- C ABI：`solver/pulse_c.h`（`pulse_service_create/compile/query/...`），
-  可构建 `build/libpulse_solver.so`（`make shared`）供 ctypes/外部台架
-  直接调用。
-- 台架程序 `bench/bench.cpp` 直接链接该库，覆盖题面三个锚点、量程边界、
-  状态保留、参数校验、前向线性与 300 个随机整数精确往返；
+  核心类型 `pulse::TableService`（有状态：compile/query/install/swapTable/
+  active）、无状态 `pulse::solve(pulse::CompileRequest)`、
+  `pulse::simulateLoad(tau, drive)`，以及换表瞬态
+  `pulse::simulateSwapTransient(...)` 与 `pulse::steadyStateField(...)`。
+- C ABI：`solver/pulse_c.h`（`pulse_service_create/compile/query/.../
+  pulse_swap_table`），可构建 `build/libpulse_solver.so`（`make shared`）
+  供 ctypes/外部台架直接调用。换表模式用 `PULSE_MODE_DIRECT` /
+  `PULSE_MODE_COLD`，状态码新增 `PULSE_OVER_VOLTAGE`(4) 与
+  `PULSE_OUT_OF_TOLERANCE`(5)。
+- 台架程序 `bench/bench.cpp` 直接链接该库，覆盖题面编译锚点、换表瞬态
+  锚点、量程边界、状态保留、参数校验、前向线性与 300 个随机整数精确往返；
   `./bench/pulse_bench` 退出码 0 表示全部通过。
 
 ## 验证快照（本机实测）
 
 ```
-tests/test_solver : unit failures=0            (16 项)
-bench/pulse_bench: checks=27 failures=0 BENCH RESULT: PASS
+tests/test_solver : unit failures=0
+bench/pulse_bench: checks=49 failures=0 BENCH RESULT: PASS
                    300 integer-exact synthetic round-trip cases pass
-                   bench max RSS = 3.2 MiB
-tests/test_api.py : checks=25 failures=0       (对 18080 端口实服务)
+                   bench max RSS = 3.1 MiB
+tests/test_api.py : checks=42 failures=0       （对实服务，含 17 项换表用例）
 scripts/run_e2e.sh: ==> ALL CHECKS PASSED
+换表瞬态最坏规模（τ=32、32 格、N=256、2048 周期）：峰值 RSS ≈ 7 MiB，
+                   远低于 32 MiB 上限；常规锚点规模为毫秒级。
 ```

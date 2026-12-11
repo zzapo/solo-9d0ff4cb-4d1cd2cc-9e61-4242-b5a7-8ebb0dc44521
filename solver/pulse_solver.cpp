@@ -107,6 +107,8 @@ const char* statusName(Status s) {
         case Status::OverRange: return "over_range";
         case Status::Unreachable: return "unreachable";
         case Status::Invalid: return "invalid";
+        case Status::OverVoltage: return "over_voltage";
+        case Status::OutOfTolerance: return "out_of_tolerance";
     }
     return "unknown";
 }
@@ -299,6 +301,183 @@ bool polishIntegerTable(int tau, const std::vector<int>& target,
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// Live meter-swap transient: lossy open stub via wave-variable Yee FDTD.
+//
+// The normalized current folds the 50 ohm line impedance in, so voltages and
+// drive values stay in mV. At CFL = 1 (dt = dx = 1/cells_per_beat) the
+// lossless equations route right/left waves exactly from cell to cell, which
+// keeps the junction scattering and the open-end reflection free of the
+// half-cell artifacts of a naive staggered grid. Shunt leakage sigma*v is
+// applied at every voltage node as an exponential factor per substep; in the
+// lossless limit the engine reduces to exact wave routing.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Double-precision transient engine. The acceptance anchors are defined at
+// this precision (the reference FDTD uses IEEE doubles), and the inner loop
+// is kept allocation-free with precomputed shunt coefficients and reused
+// buffers. R/L hold the right/left-going wave amplitudes at the J+1 edges.
+//
+// Shunt leakage at a node maps (R,L) through the symmetric matrix
+//   v' = g v, i' = i  with v = R+L, i = R-L
+//   R' = cS*R + cD*L,  L' = cD*R + cS*L
+// where cS = (1+g)/2 and cD = (1-g)/2. For g == 1 (no leakage) cD is 0 and
+// cS is 1, so the same tight loop covers both the lossy and lossless cases.
+struct WaveEngine {
+    int J = 0;
+    int Msub = 0;                 // substeps per beat (= cells per beat)
+    double g = 1.0;               // per-substep node shunt factor exp(-sigma dx)
+    std::vector<double> R, L, nR, nL;
+
+    WaveEngine(int tau, int M, double sigma) : Msub(M) {
+        J = tau * M;
+        const double dx = 1.0 / (double)M;
+        g = std::exp(-sigma * dx);
+        R.assign(J + 1, 0.0);
+        L.assign(J + 1, 0.0);
+        nR.resize(J + 1);
+        nL.resize(J + 1);
+    }
+
+    void seed(const std::vector<double>& v, const std::vector<double>& i) {
+        for (int j = 0; j <= J; ++j) {
+            R[j] = (v[j] + i[j]) * 0.5;
+            L[j] = (v[j] - i[j]) * 0.5;
+        }
+    }
+
+    // Run `beats` beats (drive repeats every N), append beat means and update
+    // the running maximum absolute beat mean. This is a single-pass sparse
+    // form of the reference wave-Yee update. The reference first routes the
+    // waves and then applies the node shunt (voltage scaled by g, current
+    // preserved). Because both steps are linear, they combine into one update
+    // per node reading only the two neighboring routed waves:
+    //   R' = cS R + cD L,  L' = cD R + cS L
+    // with cS = (1+g)/2 and cD = (g-1)/2. This is bit-for-bit equivalent (to
+    // rounding) to the explicit two-pass update while doing one array sweep.
+    // The lossless case g == 1 reduces to pure routing.
+    void run(int beats, const std::vector<int>& drive,
+             std::vector<double>& means, double& beat_peak) {
+        const int N = (int)drive.size();
+        const double k23 = 2.0 / 3.0;
+        const double cS = (1.0 + g) * 0.5;
+        const double cD = (g - 1.0) * 0.5;
+        const bool lossless = (g == 1.0);
+        for (int beat = 0; beat < beats; ++beat) {
+            const double d = (double)drive[beat % N];
+            double acc = 0.0;
+            for (int sub = 0; sub < Msub; ++sub) {
+                if (lossless) {
+                    for (int j = 1; j <= J; ++j) nR[j] = R[j - 1];
+                    for (int j = 0; j < J; ++j) nL[j] = L[j + 1];
+                    nL[J] = nR[J];
+                    double V0 = k23 * (d + nL[0]);
+                    nR[0] = V0 - nL[0];
+                    R.swap(nR);
+                    L.swap(nL);
+                    acc += V0;
+                } else {
+                    // Interior nodes j=1..J-1: routed pair (R[j-1], L[j+1]).
+                    for (int j = 1; j < J; ++j) {
+                        double rp = R[j - 1];
+                        double lp = L[j + 1];
+                        nR[j] = cS * rp + cD * lp;
+                        nL[j] = cD * rp + cS * lp;
+                    }
+                    // Open node j=J: routed pair is (R[J-1], R[J-1]).
+                    double ro = R[J - 1];
+                    nR[J] = (cS + cD) * ro;
+                    nL[J] = (cS + cD) * ro;
+                    // Junction node 0: scatter on the pre-shunt routed echo
+                    // L[1], then apply the same shunt.
+                    double l0 = (J >= 1) ? L[1] : 0.0;
+                    double V0 = k23 * (d + l0);
+                    double r0 = V0 - l0;
+                    nR[0] = cS * r0 + cD * l0;
+                    nL[0] = cD * r0 + cS * l0;
+                    R.swap(nR);
+                    L.swap(nL);
+                    acc += V0;
+                }
+            }
+            double beat_mean = acc / (double)Msub;
+            means.push_back(beat_mean);
+            double a = std::fabs(beat_mean);
+            if (a > beat_peak) beat_peak = a;
+        }
+    }
+};
+
+}  // namespace
+
+std::pair<std::vector<double>, std::vector<double>>
+steadyStateField(int tau, double sigma, int M,
+                 const std::vector<int>& drive) {
+    if (tau < MIN_DELAY || tau > MAX_DELAY)
+        throw std::invalid_argument("delay out of range");
+    if (M != 16 && M != 32)
+        throw std::invalid_argument("cells_per_beat must be 16 or 32");
+    if (sigma < MIN_LEAKAGE || sigma > MAX_LEAKAGE)
+        throw std::invalid_argument("leakage must be in [0,2]");
+    const int J = tau * M;
+    const int N = (int)drive.size();
+    WaveEngine eng(tau, M, sigma);
+    std::vector<double> prev(N, 0.0);
+    constexpr double SS_TOL = 1e-12;
+    constexpr int MAX_SS_CYCLES = 20000;
+    for (int c = 0; c < MAX_SS_CYCLES; ++c) {
+        std::vector<double> means;
+        double beat_peak = 0.0;
+        eng.run(N, drive, means, beat_peak);
+        if (c > 0) {
+            double err = 0.0;
+            for (int k = 0; k < N; ++k)
+                err = std::max(err, std::fabs(means[k] - prev[k]));
+            if (err < SS_TOL) break;
+        }
+        prev = std::move(means);
+    }
+    std::vector<double> v(J + 1), i(J + 1);
+    for (int j = 0; j <= J; ++j) {
+        v[j] = eng.R[j] + eng.L[j];
+        i[j] = eng.R[j] - eng.L[j];
+    }
+    return {std::move(v), std::move(i)};
+}
+
+std::vector<double> simulateSwapTransient(
+    int tau, double sigma, int M, int cycles,
+    const std::vector<int>& drive, SwapMode mode,
+    const std::vector<double>* init_v,
+    const std::vector<double>* init_i,
+    double* beat_peak_mv) {
+    if (tau < MIN_DELAY || tau > MAX_DELAY)
+        throw std::invalid_argument("delay out of range");
+    if (M != 16 && M != 32)
+        throw std::invalid_argument("cells_per_beat must be 16 or 32");
+    if (sigma < MIN_LEAKAGE || sigma > MAX_LEAKAGE)
+        throw std::invalid_argument("leakage must be in [0,2]");
+    if (cycles < MIN_SWAP_CYCLES || cycles > MAX_SWAP_CYCLES)
+        throw std::invalid_argument("cycles must be in [1,2048]");
+    if (drive.size() < (size_t)MIN_PERIOD || drive.size() > (size_t)MAX_PERIOD)
+        throw std::invalid_argument("period out of range");
+    const int J = tau * M;
+    const int N = (int)drive.size();
+    WaveEngine eng(tau, M, sigma);
+    if (mode == SwapMode::DirectCut && init_v && init_i &&
+        (int)init_v->size() == J + 1 && (int)init_i->size() == J + 1) {
+        eng.seed(*init_v, *init_i);
+    }
+    std::vector<double> means;
+    means.reserve((size_t)cycles * (size_t)N);
+    double beat_peak = 0.0;
+    eng.run(cycles * N, drive, means, beat_peak);
+    if (beat_peak_mv) *beat_peak_mv = beat_peak;
+    return means;
+}
+
 CompileResult solve(const CompileRequest& req) {
     CompileResult res;
     res.status = Status::Invalid;
@@ -422,6 +601,109 @@ CompileResult TableService::compile(const CompileRequest& req) {
     }
     // Any other status leaves the previous in-use table untouched.
     return res;
+}
+
+SwapResult TableService::swapTable(const SwapRequest& req) {
+    SwapResult out;
+    out.status = Status::Invalid;
+
+    if (req.delay < MIN_DELAY || req.delay > MAX_DELAY) {
+        out.message = "delay must be in [1,32] beats";
+        return out;
+    }
+    if (!(req.leakage >= MIN_LEAKAGE && req.leakage <= MAX_LEAKAGE)) {
+        out.message = "leakage sigma must be in [0,2]";
+        return out;
+    }
+    if (req.cells_per_beat != 16 && req.cells_per_beat != 32) {
+        out.message = "cells_per_beat must be 16 or 32";
+        return out;
+    }
+    if (req.cycles < MIN_SWAP_CYCLES || req.cycles > MAX_SWAP_CYCLES) {
+        out.message = "cycles must be in [1,2048]";
+        return out;
+    }
+    if (req.table.empty() || req.table.size() != req.target.size()) {
+        out.message = "table and target must be non-empty and equal length";
+        return out;
+    }
+    const int n = (int)req.table.size();
+    if (n < MIN_PERIOD || n > MAX_PERIOD) {
+        out.message = "period must be in [2,256]";
+        return out;
+    }
+    if (req.peak_limit_mv < 0.0 || req.error_limit_mv < 0.0) {
+        out.message = "peak and error limits must be non-negative";
+        return out;
+    }
+
+    // Direct cut seeds the field from the in-use table's periodic steady state
+    // on the same branch. With no active table the seed is the zero field.
+    std::vector<double> seed_v, seed_i;
+    const std::vector<double>* pv = nullptr;
+    const std::vector<double>* pi = nullptr;
+    if (req.mode == SwapMode::DirectCut && has_active_ &&
+        (int)active_table_.size() == n) {
+        auto field = steadyStateField(req.delay, req.leakage,
+                                      req.cells_per_beat, active_table_);
+        seed_v = std::move(field.first);
+        seed_i = std::move(field.second);
+        pv = &seed_v;
+        pi = &seed_i;
+    }
+
+    double beat_peak = 0.0;
+    std::vector<double> means;
+    try {
+        means = simulateSwapTransient(req.delay, req.leakage,
+                                      req.cells_per_beat, req.cycles,
+                                      req.table, req.mode, pv, pi, &beat_peak);
+    } catch (const std::exception& e) {
+        out.message = e.what();
+        return out;
+    }
+
+    out.beat_peak_mv = beat_peak;
+    out.final_load_mv.assign(means.end() - n, means.end());
+    ld max_err = 0.0L;
+    for (int k = 0; k < n; ++k) {
+        max_err = std::max(
+            max_err, fabsl((ld)out.final_load_mv[k] - (ld)req.target[k]));
+    }
+    out.max_load_error_mv = (double)max_err;
+
+    const bool over_voltage = beat_peak > req.peak_limit_mv + 1e-9L;
+    const bool out_of_tol = max_err > (ld)req.error_limit_mv + 1e-9L;
+
+    if (over_voltage) {
+        // When both fail, over-voltage is reported per the fixture convention.
+        out.status = Status::OverVoltage;
+        out.applied = false;
+        out.message = "swap transient peak " +
+            std::to_string(beat_peak) + " mV exceeds peak limit " +
+            std::to_string(req.peak_limit_mv) + " mV; original table retained";
+        return out;
+    }
+    if (out_of_tol) {
+        out.status = Status::OutOfTolerance;
+        out.applied = false;
+        out.message = "final-cycle load error " +
+            std::to_string(out.max_load_error_mv) +
+            " mV exceeds error limit " +
+            std::to_string(req.error_limit_mv) + " mV; original table retained";
+        return out;
+    }
+
+    out.status = Status::Ok;
+    out.applied = true;
+    has_active_ = true;
+    active_delay_ = req.delay;
+    active_table_ = req.table;
+    active_target_ = req.target;
+    out.message = "swap accepted: peak " + std::to_string(beat_peak) +
+                  " mV within limit, final-cycle error " +
+                  std::to_string(out.max_load_error_mv) + " mV within limit";
+    return out;
 }
 
 QueryResult TableService::query(int new_delay) const {

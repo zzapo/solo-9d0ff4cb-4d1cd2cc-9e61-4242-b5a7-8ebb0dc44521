@@ -79,6 +79,62 @@ long long parseNumberAt(const std::string& body, size_t p, bool& ok) {
     return std::strtoll(body.substr(p, i - p).c_str(), nullptr, 10);
 }
 
+// Parse a floating-point value (integer or decimal) at position p.
+double parseDoubleAt(const std::string& body, size_t p, bool& ok) {
+    size_t i = p;
+    while (i < body.size() &&
+           (std::isspace((unsigned char)body[i]) || body[i] == '+' ||
+            body[i] == '-'))
+        ++i;
+    size_t start = i;
+    while (i < body.size() &&
+           (std::isdigit((unsigned char)body[i]) || body[i] == '.' ||
+            body[i] == 'e' || body[i] == 'E' || body[i] == '+' ||
+            body[i] == '-'))
+        ++i;
+    if (i == start) { ok = false; return 0.0; }
+    ok = true;
+    return std::strtod(body.substr(start, i - start).c_str(), nullptr);
+}
+
+bool getDouble(const std::string& body, const std::string& key, double& out) {
+    size_t p;
+    if (!findValue(body, key, p)) return false;
+    bool ok;
+    double v = parseDoubleAt(body, p, ok);
+    if (!ok) return false;
+    out = v;
+    return true;
+}
+
+bool getDoubleAny(const std::string& body,
+                  std::initializer_list<const char*> keys, double& out) {
+    for (const char* k : keys) {
+        if (getDouble(body, k, out)) return true;
+    }
+    return false;
+}
+
+// Extract a string value for key (no embedded quotes expected).
+bool getString(const std::string& body, const std::string& key,
+               std::string& out) {
+    size_t p;
+    if (!findValue(body, key, p)) return false;
+    if (p >= body.size() || body[p] != '"') return false;
+    size_t e = body.find('"', p + 1);
+    if (e == std::string::npos) return false;
+    out = body.substr(p + 1, e - p - 1);
+    return true;
+}
+
+bool getStringAny(const std::string& body,
+                  std::initializer_list<const char*> keys, std::string& out) {
+    for (const char* k : keys) {
+        if (getString(body, k, out)) return true;
+    }
+    return false;
+}
+
 bool getInt(const std::string& body, const std::string& key, long long& out) {
     size_t p;
     if (!findValue(body, key, p)) return false;
@@ -292,13 +348,78 @@ std::string handleInstall(const std::string& body) {
     return o.str();
 }
 
+std::string handleSwap(const std::string& body) {
+    pulse::SwapRequest req;
+    long long delay = 1, cells = 16, cycles = 40;
+    double leakage = 0.0, peak_lim = 0.0, err_lim = 0.0;
+    getIntAny(body, {"delay", "tau", "branch_delay", "one_way_delay"}, delay);
+    getDoubleAny(body, {"leakage", "sigma", "leak", "conductance",
+                        "leakage_sigma"}, leakage);
+    getIntAny(body, {"cells_per_beat", "cells", "grid", "resolution",
+                     "cellsPerBeat"}, cells);
+    getIntAny(body, {"cycles", "periods", "n_cycles", "num_cycles"}, cycles);
+    getDoubleAny(body, {"peak_limit_mv", "peak_limit", "peakLimit",
+                        "peak_lim", "limit_mv"}, peak_lim);
+    getDoubleAny(body, {"error_limit_mv", "error_limit", "errorLimit",
+                        "err_limit", "tol_mv"}, err_lim);
+    std::string mode_str;
+    getStringAny(body, {"mode", "swap_mode", "start", "start_mode"}, mode_str);
+
+    std::vector<int> table, target;
+    if (!getIntArrayAny(body, {"table", "drive", "drive_table", "candidate",
+                               "candidate_table"}, table) ||
+        !getIntArrayAny(body, {"target", "targets", "target_mv"}, target)) {
+        return "{\"status\":\"invalid\",\"message\":\"need table and target arrays\"}";
+    }
+
+    req.delay = (int)delay;
+    req.leakage = leakage;
+    req.cells_per_beat = (int)cells;
+    req.cycles = (int)cycles;
+    req.table = table;
+    req.target = target;
+    req.peak_limit_mv = peak_lim;
+    req.error_limit_mv = err_lim;
+    std::string m = mode_str;
+    std::transform(m.begin(), m.end(), m.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+    if (m == "direct" || m == "direct_cut" || m == "directcut" ||
+        m == "hot" || m == "hot_swap") {
+        req.mode = pulse::SwapMode::DirectCut;
+    } else {
+        req.mode = pulse::SwapMode::ColdStart;  // default for cold/empty/unknown
+    }
+
+    pulse::SwapResult res;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        res = g_service.swapTable(req);
+    }
+    std::ostringstream o;
+    o << "{\"status\":\"" << pulse::statusName(res.status) << "\","
+      << "\"beat_peak_mv\":" << std::fixed << std::setprecision(9)
+      << res.beat_peak_mv << ","
+      << "\"max_load_error_mv\":" << std::fixed << std::setprecision(9)
+      << res.max_load_error_mv << ","
+      << "\"applied\":" << (res.applied ? "true" : "false") << ","
+      << "\"mode\":\""
+      << (req.mode == pulse::SwapMode::DirectCut ? "direct" : "cold") << "\","
+      << "\"cells_per_beat\":" << req.cells_per_beat << ","
+      << "\"cycles\":" << req.cycles << ","
+      << "\"period\":" << res.final_load_mv.size() << ","
+      << "\"final_load_mv\":" << doubleArrayJson(res.final_load_mv) << ","
+      << "\"message\":\"" << jsonEscape(res.message) << "\"}";
+    return o.str();
+}
+
 std::string handleRoot() {
     return "{\"service\":\"pulse-table-compiler\","
            "\"endpoints\":[\"GET /healthz\",\"GET /api/v1/active\","
            "\"POST /api/v1/compile\",\"POST /api/v1/query\","
-           "\"POST /api/v1/install\"],"
+           "\"POST /api/v1/install\",\"POST /api/v1/swap\"],"
            "\"spec\":\"three 50ohm T-junction, open stub, q=2*tau periodic "
-           "steady state, integer mV drive, tolerance 0.01 mV\"}";
+           "steady state, integer mV drive, tolerance 0.01 mV; live swap "
+           "transient on lossy stub via wave Yee FDTD\"}";
 }
 
 // ---------- HTTP plumbing ----------
@@ -358,6 +479,8 @@ std::string readHttpRequest(int fd) {
             responseBody = handleQuery(body);
         else if (method == "POST" && path == "/api/v1/install")
             responseBody = handleInstall(body);
+        else if (method == "POST" && path == "/api/v1/swap")
+            responseBody = handleSwap(body);
         else {
             statusCode = 404;
             statusText = "Not Found";

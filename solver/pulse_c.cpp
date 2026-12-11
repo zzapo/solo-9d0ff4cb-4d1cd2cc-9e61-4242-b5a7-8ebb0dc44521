@@ -18,6 +18,8 @@ int mapStatus(pulse::Status st) {
         case pulse::Status::OverRange: return PULSE_OVER_RANGE;
         case pulse::Status::Unreachable: return PULSE_UNREACHABLE;
         case pulse::Status::Invalid: return PULSE_INVALID;
+        case pulse::Status::OverVoltage: return PULSE_OVER_VOLTAGE;
+        case pulse::Status::OutOfTolerance: return PULSE_OUT_OF_TOLERANCE;
     }
     return PULSE_INVALID;
 }
@@ -112,6 +114,45 @@ int pulse_install_active(PulseService* svc, int delay, int period,
         return PULSE_INVALID;
     }
     return PULSE_OK;
+}
+
+int pulse_swap_table(PulseService* svc, int delay, double leakage,
+                     int cells_per_beat, int mode, int cycles, int period,
+                     const int* table, const int* target,
+                     double peak_limit, double error_limit,
+                     double* final_load, double* beat_peak, double* max_error) {
+    if (!svc || !table || !target || period <= 0) {
+        setError("null argument");
+        return PULSE_INVALID;
+    }
+    auto* service = reinterpret_cast<pulse::TableService*>(svc);
+    pulse::SwapRequest req;
+    req.delay = delay;
+    req.leakage = leakage;
+    req.cells_per_beat = cells_per_beat;
+    req.mode = (mode == PULSE_MODE_DIRECT)
+                   ? pulse::SwapMode::DirectCut
+                   : pulse::SwapMode::ColdStart;
+    req.cycles = cycles;
+    req.table.assign(table, table + period);
+    req.target.assign(target, target + period);
+    req.peak_limit_mv = peak_limit;
+    req.error_limit_mv = error_limit;
+    pulse::SwapResult res;
+    try {
+        res = service->swapTable(req);
+    } catch (const std::exception& e) {
+        setError(e.what());
+        return PULSE_INVALID;
+    }
+    if (beat_peak) *beat_peak = res.beat_peak_mv;
+    if (max_error) *max_error = res.max_load_error_mv;
+    if (final_load) {
+        for (int i = 0; i < period && i < (int)res.final_load_mv.size(); ++i)
+            final_load[i] = res.final_load_mv[i];
+    }
+    if (res.status != pulse::Status::Ok) setError(res.message);
+    return mapStatus(res.status);
 }
 
 int pulse_has_active(const PulseService* svc) {

@@ -53,6 +53,21 @@ class PulseClient:
                           {"delay": delay, "table": list(table),
                            "target": list(target)})
 
+    def swap(self, delay, table, target, leakage=0.0, cells_per_beat=16,
+             mode="cold", cycles=40, peak_limit_mv=0.0, error_limit_mv=0.0):
+        payload = {
+            "delay": delay,
+            "leakage": leakage,
+            "cells_per_beat": cells_per_beat,
+            "mode": mode,
+            "cycles": cycles,
+            "table": list(table),
+            "target": list(target),
+            "peak_limit_mv": peak_limit_mv,
+            "error_limit_mv": error_limit_mv,
+        }
+        return self._call("POST", "/api/v1/swap", payload)
+
 
 def _parse_ints(s):
     return [int(x) for x in s.split(",") if x.strip() != ""]
@@ -80,6 +95,18 @@ def main(argv=None):
     ins.add_argument("--table", required=True)
     ins.add_argument("--target", required=True)
 
+    swp = sub.add_parser("swap")
+    swp.add_argument("--delay", type=int, required=True)
+    swp.add_argument("--table", required=True, help="comma-separated integer mV")
+    swp.add_argument("--target", required=True)
+    swp.add_argument("--leakage", type=float, default=0.0,
+                     help="shunt conductance sigma in [0,2]")
+    swp.add_argument("--cells-per-beat", type=int, default=16, choices=[16, 32])
+    swp.add_argument("--mode", choices=["direct", "cold"], default="cold")
+    swp.add_argument("--cycles", type=int, default=40)
+    swp.add_argument("--peak-limit", type=float, required=True)
+    swp.add_argument("--error-limit", type=float, required=True)
+
     args = ap.parse_args(argv)
     cli = PulseClient(args.base_url)
     if args.cmd == "health":
@@ -94,6 +121,14 @@ def main(argv=None):
     elif args.cmd == "install":
         out = cli.install(args.delay, _parse_ints(args.table),
                           _parse_ints(args.target))
+    elif args.cmd == "swap":
+        out = cli.swap(args.delay, _parse_ints(args.table),
+                       _parse_ints(args.target),
+                       leakage=args.leakage,
+                       cells_per_beat=args.cells_per_beat,
+                       mode=args.mode, cycles=args.cycles,
+                       peak_limit_mv=args.peak_limit,
+                       error_limit_mv=args.error_limit)
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 

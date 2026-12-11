@@ -153,6 +153,86 @@ def main():
                                      for v in tbl),
               "returned table length N, integer, within reported peak")
 
+    # ---- Live meter-swap transient (damp leaky stub) ----
+    OLD = [150, 0]
+    CAND = [100, 0]
+    ST = [100, 0]
+    REF_FIRST = 91.515744
+
+    st, _ = call(base, "POST", "/api/v1/install",
+                 {"delay": 1, "table": OLD, "target": OLD})
+    check(st == 200, "install old [150,0] table for swap tests")
+
+    # S1: direct cut, 40 cycles -> over-voltage from the old residual wave,
+    # original table retained.
+    st, s1 = call(base, "POST", "/api/v1/swap",
+                  {"delay": 1, "leakage": 0.25, "cells_per_beat": 16,
+                   "mode": "direct", "cycles": 40, "table": CAND,
+                   "target": ST, "peak_limit_mv": 100, "error_limit_mv": 9})
+    check(s1.get("status") == "over_voltage" and s1.get("applied") is False,
+          "S1 direct-cut 40 cycles -> over_voltage, not applied", str(s1))
+    st, act = call(base, "GET", "/api/v1/active")
+    check(act.get("table") == OLD, "S1 original table retained", str(act))
+
+    # S2: cold start, 1 cycle -> out of tolerance, retained.
+    st, s2 = call(base, "POST", "/api/v1/swap",
+                  {"delay": 1, "leakage": 0.25, "cells_per_beat": 32,
+                   "mode": "cold", "cycles": 1, "table": CAND,
+                   "target": ST, "peak_limit_mv": 100, "error_limit_mv": 9})
+    check(s2.get("status") == "out_of_tolerance" and s2.get("applied") is False,
+          "S2 cold-start 1 cycle -> out_of_tolerance, not applied", str(s2))
+    st, act = call(base, "GET", "/api/v1/active")
+    check(act.get("table") == OLD, "S2 original table retained", str(act))
+
+    # Both limits violated at once on a direct cut -> over-voltage precedence.
+    st, sb = call(base, "POST", "/api/v1/swap",
+                  {"delay": 1, "leakage": 0.25, "cells_per_beat": 16,
+                   "mode": "direct", "cycles": 1, "table": CAND,
+                   "target": ST, "peak_limit_mv": 100, "error_limit_mv": 9})
+    check(sb.get("status") == "over_voltage",
+          "both-fail swap reports over_voltage first", str(sb))
+
+    # S3: cold start, 40 cycles -> applied; grid-convergent first beat and peak.
+    for cells, tol in ((16, 0.08), (32, 0.04)):
+        st, s3 = call(base, "POST", "/api/v1/swap",
+                      {"delay": 1, "leakage": 0.25, "cells_per_beat": cells,
+                       "mode": "cold", "cycles": 40, "table": CAND,
+                       "target": ST, "peak_limit_mv": 100, "error_limit_mv": 9})
+        ok_status = s3.get("status") == "ok" and s3.get("applied") is True
+        first = (s3.get("final_load_mv") or [0])[0]
+        peak = s3.get("beat_peak_mv", 0)
+        err = s3.get("max_load_error_mv", 99)
+        check(ok_status and abs(first - REF_FIRST) <= tol,
+              f"S3 cold 40 M={cells} applied, first beat near 91.515744", str(s3))
+        check(abs(peak - 98.604) <= 0.1,
+              f"S3 M={cells} beat-mean peak 98.604 +/- 0.1", str(s3))
+        check(err <= 9, f"S3 M={cells} final error within limit 9", str(s3))
+        # finer grid is at least as accurate on the first-beat distance
+        if cells == 32:
+            check(abs(first - REF_FIRST) < 0.04,
+                  "fine 32-cell grid is more accurate", str(s3))
+
+    # The last successful swap made [100,0] active.
+    st, act = call(base, "GET", "/api/v1/active")
+    check(act.get("table") == CAND, "successful swap installed candidate", str(act))
+
+    # Swap parameter validation.
+    st, bad = call(base, "POST", "/api/v1/swap",
+                   {"delay": 1, "leakage": 2.5, "cells_per_beat": 16,
+                    "mode": "cold", "cycles": 40, "table": CAND,
+                    "target": ST, "peak_limit_mv": 100, "error_limit_mv": 9})
+    check(bad.get("status") == "invalid", "leakage > 2 invalid", str(bad))
+    st, bad = call(base, "POST", "/api/v1/swap",
+                   {"delay": 1, "leakage": 0.25, "cells_per_beat": 12,
+                    "mode": "cold", "cycles": 40, "table": CAND,
+                    "target": ST, "peak_limit_mv": 100, "error_limit_mv": 9})
+    check(bad.get("status") == "invalid", "cells_per_beat 12 invalid", str(bad))
+    st, bad = call(base, "POST", "/api/v1/swap",
+                   {"delay": 1, "leakage": 0.25, "cells_per_beat": 16,
+                    "mode": "cold", "cycles": 2049, "table": CAND,
+                    "target": ST, "peak_limit_mv": 100, "error_limit_mv": 9})
+    check(bad.get("status") == "invalid", "cycles 2049 invalid", str(bad))
+
     print(f"\n[e2e] checks={CHECKS} failures={FAILURES}")
     return 1 if FAILURES else 0
 

@@ -36,6 +36,9 @@ using pulse::CompileRequest;
 using pulse::CompileResult;
 using pulse::QueryResult;
 using pulse::Status;
+using pulse::SwapMode;
+using pulse::SwapRequest;
+using pulse::SwapResult;
 using pulse::TableService;
 
 static int g_failures = 0;
@@ -301,11 +304,130 @@ static void runPropertyChecks() {
 #endif
 }
 
+// Live meter-swap transient anchors on the damp leaky stub.
+static void runSwapChecks() {
+    std::printf("\n[S] Live meter-swap transient checks\n");
+    const int tau = 1;
+    const double sigma = 0.25;
+    const std::vector<int> old_table = {150, 0};
+    const std::vector<int> cand = {100, 0};
+    const std::vector<int> target = {100, 0};
+    const double peak_lim = 100.0;
+    const double err_lim = 9.0;
+    const double REF_FIRST = 91.515744;
+
+    // Lossless limit of the transient engine is exact wave routing.
+    {
+        double peak = 0.0;
+        auto means = pulse::simulateSwapTransient(1, 0.0, 16, 60, old_table,
+                                           SwapMode::ColdStart,
+                                           nullptr, nullptr, &peak);
+        check(std::fabs(means[means.size() - 2] - 150.0) < 1e-9 &&
+                  std::fabs(means.back()) < 1e-9,
+              "lossless swap transient settles to [150,0]");
+    }
+
+    for (int M : {16, 32}) {
+        const double first_tol = (M == 16) ? 0.08 : 0.04;
+
+        // Cold start 40 cycles: accepted, grid-convergent first beat and peak.
+        {
+            TableService svc;
+            SwapRequest r;
+            r.delay = tau; r.leakage = sigma; r.cells_per_beat = M;
+            r.mode = SwapMode::ColdStart; r.cycles = 40;
+            r.table = cand; r.target = target;
+            r.peak_limit_mv = peak_lim; r.error_limit_mv = err_lim;
+            SwapResult s = svc.swapTable(r);
+            check(s.status == Status::Ok && s.applied,
+                  "swap cold 40 applies (M=" + std::to_string(M) + ")");
+            check(std::fabs(s.final_load_mv[0] - REF_FIRST) <= first_tol,
+                  "swap cold first beat within grid tolerance",
+                  "first=" + std::to_string(s.final_load_mv[0]));
+            check(std::fabs(s.beat_peak_mv - 98.604) <= 0.1,
+                  "swap cold beat peak 98.604 +/- 0.1",
+                  "peak=" + std::to_string(s.beat_peak_mv));
+            check(s.max_load_error_mv <= err_lim,
+                  "swap cold final-cycle error within 9 mV");
+        }
+
+        // Cold start 1 cycle: out of tolerance and the old table is retained.
+        {
+            TableService svc;
+            svc.installActive(tau, old_table, old_table);
+            SwapRequest r;
+            r.delay = tau; r.leakage = sigma; r.cells_per_beat = M;
+            r.mode = SwapMode::ColdStart; r.cycles = 1;
+            r.table = cand; r.target = target;
+            r.peak_limit_mv = peak_lim; r.error_limit_mv = err_lim;
+            SwapResult s = svc.swapTable(r);
+            check(s.status == Status::OutOfTolerance && !s.applied,
+                  "swap cold 1 cycle out_of_tolerance (M=" +
+                  std::to_string(M) + ")");
+            check(svc.activeTable() == old_table,
+                  "out-of-tolerance swap keeps the old table");
+        }
+
+        // Direct cut 40 cycles: the residual wave trips over-voltage.
+        {
+            TableService svc;
+            svc.installActive(tau, old_table, old_table);
+            SwapRequest r;
+            r.delay = tau; r.leakage = sigma; r.cells_per_beat = M;
+            r.mode = SwapMode::DirectCut; r.cycles = 40;
+            r.table = cand; r.target = target;
+            r.peak_limit_mv = peak_lim; r.error_limit_mv = err_lim;
+            SwapResult s = svc.swapTable(r);
+            check(s.status == Status::OverVoltage && !s.applied,
+                  "swap direct cut 40 over_voltage (M=" +
+                  std::to_string(M) + ")",
+                  "peak=" + std::to_string(s.beat_peak_mv));
+            check(svc.activeTable() == old_table,
+                  "over-voltage swap keeps the old table");
+        }
+    }
+
+    // When both limits fail at once, over-voltage takes precedence.
+    {
+        TableService svc;
+        svc.installActive(tau, old_table, old_table);
+        SwapRequest r;
+        r.delay = tau; r.leakage = sigma; r.cells_per_beat = 16;
+        r.mode = SwapMode::DirectCut; r.cycles = 1;
+        r.table = cand; r.target = target;
+        r.peak_limit_mv = peak_lim; r.error_limit_mv = err_lim;
+        check(svc.swapTable(r).status == Status::OverVoltage,
+              "swap both-fail reports over_voltage first");
+    }
+
+    // Parameter validation.
+    {
+        TableService svc;
+        SwapRequest r;
+        r.delay = tau; r.leakage = sigma; r.cells_per_beat = 16; r.cycles = 40;
+        r.table = cand; r.target = target;
+        r.peak_limit_mv = peak_lim; r.error_limit_mv = err_lim;
+        r.leakage = 2.5;
+        check(svc.swapTable(r).status == Status::Invalid,
+              "swap leakage > 2 invalid");
+        r.leakage = -0.1;
+        check(svc.swapTable(r).status == Status::Invalid,
+              "swap leakage < 0 invalid");
+        r.leakage = sigma; r.cells_per_beat = 12;
+        check(svc.swapTable(r).status == Status::Invalid,
+              "swap cells_per_beat other than 16/32 invalid");
+        r.cells_per_beat = 16; r.cycles = 2049;
+        check(svc.swapTable(r).status == Status::Invalid,
+              "swap cycles > 2048 invalid");
+    }
+}
+
 int main() {
     std::printf("pulse solver bench — C++ library direct-call harness\n");
     runAnchorScenarios();
     runRangeAndStateChecks();
     runPropertyChecks();
+    runSwapChecks();
     std::printf("\n========================================\n");
     std::printf("checks=%d failures=%d\n", g_checks, g_failures);
     if (g_failures == 0) {

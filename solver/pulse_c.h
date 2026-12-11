@@ -17,6 +17,11 @@ extern "C" {
 #define PULSE_OVER_RANGE 1
 #define PULSE_UNREACHABLE 2
 #define PULSE_INVALID 3
+#define PULSE_OVER_VOLTAGE 4
+#define PULSE_OUT_OF_TOLERANCE 5
+
+#define PULSE_MODE_DIRECT 0   // direct cut: seed from the in-use steady field
+#define PULSE_MODE_COLD 1     // cold start: zero field
 
 typedef struct PulseService PulseService;
 
@@ -40,6 +45,16 @@ int pulse_query(PulseService* svc, int new_delay, double* out_load,
 // Install an explicit active table/target pair (e.g. for bench scenarios).
 int pulse_install_active(PulseService* svc, int delay, int period,
                          const int* table, const int* target);
+
+// Live meter swap. table/target have length period. mode is one of
+// PULSE_MODE_DIRECT / PULSE_MODE_COLD. On PULSE_OK the candidate table becomes
+// active. final_load (caller-allocated, length >= period) receives the final
+// cycle beat means; *beat_peak and *max_error report the transient metrics.
+int pulse_swap_table(PulseService* svc, int delay, double leakage,
+                     int cells_per_beat, int mode, int cycles, int period,
+                     const int* table, const int* target,
+                     double peak_limit, double error_limit,
+                     double* final_load, double* beat_peak, double* max_error);
 
 int pulse_has_active(const PulseService* svc);
 int pulse_active_period(const PulseService* svc);
